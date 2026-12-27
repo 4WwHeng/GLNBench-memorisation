@@ -1,0 +1,59 @@
+# Clean Amazon-Computers temporal LOO (partitioned + exact subset)
+# Run via run_temporal_loo.py (do NOT pass to main.py).
+device: cuda
+
+dataset:
+  name: amazon-computers
+  root: data
+  normalize: true
+
+noise:
+  type: clean
+  rate: 0.0
+  seed: 42
+
+model:
+  name: gcn
+  hidden_channels: 64
+  n_layers: 2
+  dropout: 0.5
+  self_loop: true
+  use_residual: false
+  jk: none
+  normalization: layer     # Canonical amazon-computers.yaml uses `batch`; `layer` avoids cross-node BatchNorm coupling
+  heads: 8
+  mlp_layers: 1
+  train_eps: false
+  use_pe: false
+  pe_dim: 8
+  # Unused for gcn, kept explicitly for full get_model(...) parity and hashing
+  inner_gnn: gcn
+  pre_linear: false
+  lin_res: false
+  mod_norm: none
+  pre_ln: false
+
+training:
+  method: standard
+  lr: 0.01
+  weight_decay: 5.0e-4     # Explicit float syntax for YAML 1.1
+  epochs: 300
+  mode: transductive
+  early_stopping: false
+
+temporal_loo:
+  split_seed: 42
+  train_ratio: 0.8
+  val_ratio: 0.1
+  split_path: splits/amazon-computers_split.pt
+  partition_seed: 1000
+  shared_ratio: 0.50       # S_S
+  candidate_ratio: 0.25    # S_C; remaining 25% becomes S_I
+  max_partitions: 40       # Pre-generated once; pilots slice first K
+  save_scope: eval         # eval (SC+SI, 50% size) | sc (SC only, 25%) | all (100%)
+  partitions_path: splits/amazon-computers_partitions.pt
+  exact_subset_size: 200   # Pilots can pass --num-exact 100
+  exact_subset_seed: 2000
+  exact_subset_path: splits/amazon-computers_exact_subset.pt
+  model_seeds: [0, 1, 2]
+  output_dir: results/amazon-computers_temporal_loo
