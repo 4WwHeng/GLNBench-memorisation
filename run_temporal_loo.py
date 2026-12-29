@@ -144,6 +144,12 @@ def compute_config_hash(
             "candidate_ratio": float(tl["candidate_ratio"]),
             "save_scope": str(save_scope),
         }
+        # Added only when enabled so standard Experiment A config_hash is unchanged
+        if bool(tl.get("pin_exact_targets_in_sc", False)):
+            spec["partitioned"]["pin_exact_targets_in_sc"] = True
+            spec["partitioned"]["pin_exact_count"] = int(tl["pin_exact_count"])
+            spec["partitioned"]["exact_subset_seed"] = int(tl["exact_subset_seed"])
+            spec["partitioned"]["exact_subset_size"] = int(tl["exact_subset_size"])
     elif mode == "exact":
         spec["exact"] = {
             "exact_subset_seed": int(tl["exact_subset_seed"]),
@@ -234,6 +240,18 @@ def load_config(path: str) -> dict:
     save_scope = str(tl.get("save_scope", "eval")).lower()
     if save_scope not in VALID_SAVE_SCOPES:
         raise ValueError(f"Invalid temporal_loo.save_scope={save_scope!r}; choose from {VALID_SAVE_SCOPES}.")
+
+    if bool(tl.get("pin_exact_targets_in_sc", False)):
+        if "pin_exact_count" not in tl:
+            raise ValueError(
+                "temporal_loo.pin_exact_count must be set when pin_exact_targets_in_sc is true."
+            )
+        pin_n = int(tl["pin_exact_count"])
+        ex_n = int(tl["exact_subset_size"])
+        if not (1 <= pin_n <= ex_n):
+            raise ValueError(
+                f"temporal_loo.pin_exact_count ({pin_n}) must be in 1..exact_subset_size ({ex_n})."
+            )
     return cfg
 
 
@@ -295,7 +313,12 @@ def verify_split(split: dict, data, num_classes: int, cfg: dict) -> None:
         raise ValueError(f"Split hash mismatch (saved={split['split_hash']}, computed={expected_hash}).")
 
 
-def verify_partitions(part_data: dict, split: dict, cfg: dict) -> None:
+def verify_partitions(
+    part_data: dict,
+    split: dict,
+    cfg: dict,
+    exact_subset: dict | None = None,
+) -> None:
     tl = cfg["temporal_loo"]
     required = (
         "split_hash", "partition_seed", "shared_ratio", "candidate_ratio",
@@ -328,6 +351,36 @@ def verify_partitions(part_data: dict, split: dict, cfg: dict) -> None:
             f"Re-run --mode prepare --force."
         )
 
+    pin_cfg = bool(tl.get("pin_exact_targets_in_sc", False))
+    pin_saved = bool(part_data.get("pin_exact_targets_in_sc", False))
+    if pin_cfg != pin_saved:
+        raise ValueError(
+            f"Partition pin_exact_targets_in_sc mismatch (saved={pin_saved}, config={pin_cfg}). "
+            f"Use a separate partitions_path or pass --force."
+        )
+
+    expected_pinned = None
+    if pin_cfg:
+        if exact_subset is None:
+            raise ValueError("verify_partitions requires exact_subset when pin_exact_targets_in_sc=True.")
+        pin_n = int(tl["pin_exact_count"])
+        if pin_n > n_c:
+            raise ValueError(f"pin_exact_count ({pin_n}) exceeds candidate_size ({n_c}).")
+        if int(part_data.get("pin_exact_count", -1)) != pin_n:
+            raise ValueError(
+                "Partition pin_exact_count mismatch. Use a separate partitions_path or pass --force."
+            )
+        expected_pinned = np.asarray(exact_subset["subset_pos"][:pin_n], dtype=np.int64)
+        saved_pinned = np.asarray(part_data.get("pinned_pos", []))
+        if (
+            saved_pinned.ndim != 1
+            or not np.issubdtype(saved_pinned.dtype, np.integer)
+            or not np.array_equal(saved_pinned.astype(np.int64), expected_pinned)
+        ):
+            raise ValueError(
+                "Partition pinned_pos does not match exact_subset['subset_pos'][:pin_exact_count]."
+            )
+
     for p_idx, p in enumerate(part_data["partitions"]):
         counts = np.zeros(n_train, dtype=np.int8)
         for key, expected_len in (("ss_pos", n_s), ("sc_pos", n_c), ("si_pos", n_i)):
@@ -341,6 +394,11 @@ def verify_partitions(part_data: dict, split: dict, cfg: dict) -> None:
             counts[arr] += 1
         if not np.all(counts == 1):
             raise ValueError(f"Partition {p_idx} is not an exact disjoint cover of all training positions.")
+        if pin_cfg and expected_pinned is not None:
+            if not np.all(np.isin(expected_pinned, p["sc_pos"])):
+                raise ValueError(f"Partition {p_idx} is missing pinned exact-LOO targets in sc_pos.")
+            if np.any(np.isin(expected_pinned, p["si_pos"])) or np.any(np.isin(expected_pinned, p["ss_pos"])):
+                raise ValueError(f"Partition {p_idx} places pinned targets outside sc_pos.")
 
 
 def verify_exact_subset(subset: dict, split: dict, cfg: dict) -> None:
@@ -582,60 +640,7 @@ def cmd_prepare(cfg: dict, force: bool) -> None:
         f"Train: {n_train}, Val: {split['val_idx'].numel()}, Test: {split['test_idx'].numel()}"
     )
 
-    # Disjoint SS / SC / SI partitions (positions relative to train_idx)
-    part_path = Path(tl["partitions_path"])
-    part_path.parent.mkdir(parents=True, exist_ok=True)
-    max_p = int(tl["max_partitions"])
-    if part_path.exists() and not force:
-        part_data = torch.load(part_path, weights_only=False)
-        verify_partitions(part_data, split, cfg)
-        print(f"[REUSE] Verified existing partitions: {part_path}")
-    else:
-        p_seed = int(tl["partition_seed"])
-        n_s = int(round(float(tl["shared_ratio"]) * n_train))
-        n_c = int(round(float(tl["candidate_ratio"]) * n_train))
-        n_i = n_train - n_s - n_c
-        assert n_s > 0 and n_c > 0 and n_i > 0
-
-        partitions = []
-        for p in range(max_p):
-            g = torch.Generator().manual_seed(p_seed + p)
-            perm = torch.randperm(n_train, generator=g).numpy()
-            partitions.append({
-                "ss_pos": np.sort(perm[:n_s]),
-                "sc_pos": np.sort(perm[n_s : n_s + n_c]),
-                "si_pos": np.sort(perm[n_s + n_c :]),
-            })
-
-        part_data = {
-            "split_hash": split["split_hash"],
-            "partition_seed": p_seed,
-            "shared_ratio": float(tl["shared_ratio"]),
-            "candidate_ratio": float(tl["candidate_ratio"]),
-            "n_train": n_train,
-            "shared_size": n_s,
-            "candidate_size": n_c,
-            "independent_size": n_i,
-            "partitions": partitions,
-        }
-        verify_partitions(part_data, split, cfg)
-        torch.save(part_data, part_path)
-        print(f"[SAVED] {max_p} partitions (SS={n_s}, SC={n_c}, SI={n_i}): {part_path}")
-
-    for k in (5, 10, 20, max_p):
-        if k <= len(part_data["partitions"]):
-            sc_cov = np.zeros(n_train, dtype=np.int32)
-            sym_cov = np.zeros(n_train, dtype=np.int32)
-            for p in part_data["partitions"][:k]:
-                sc_cov[p["sc_pos"]] += 1
-                sym_cov[p["sc_pos"]] += 1
-                sym_cov[p["si_pos"]] += 1
-            print(
-                f"  Coverage @ K={k:2d} | SC-only: mean={sc_cov.mean():.2f}, zero={(sc_cov == 0).sum()} | "
-                f"Symmetric (SC+SI): mean={sym_cov.mean():.2f}, zero={(sym_cov == 0).sum()}"
-            )
-
-    # Exact-LOO validation subset (train-only homophily stratification)
+    # Exact-LOO validation subset prepared BEFORE partitions so targeted runs can pin it in SC
     sub_path = Path(tl["exact_subset_path"])
     sub_path.parent.mkdir(parents=True, exist_ok=True)
     if sub_path.exists() and not force:
@@ -666,6 +671,92 @@ def cmd_prepare(cfg: dict, force: bool) -> None:
         print(f"    class {cls_id:2d}: train={c_tr[cls_id]:4d} ({tr_pct:5.1f}%) | subset={c_sub[cls_id]:3d} ({sub_pct:5.1f}%)")
     zero_nbr = int(np.isnan(subset["hom_train_neighbour_train"]).sum())
     print(f"  Training nodes with 0 labelled training neighbours (hom_tr=NaN, bin -1): {zero_nbr}")
+
+    # Disjoint SS / SC / SI partitions (positions relative to train_idx)
+    part_path = Path(tl["partitions_path"])
+    part_path.parent.mkdir(parents=True, exist_ok=True)
+    max_p = int(tl["max_partitions"])
+    pin_cfg = bool(tl.get("pin_exact_targets_in_sc", False))
+    if part_path.exists() and not force:
+        part_data = torch.load(part_path, weights_only=False)
+        verify_partitions(part_data, split, cfg, exact_subset=subset if pin_cfg else None)
+        print(f"[REUSE] Verified existing partitions: {part_path}")
+    else:
+        p_seed = int(tl["partition_seed"])
+        n_s = int(round(float(tl["shared_ratio"]) * n_train))
+        n_c = int(round(float(tl["candidate_ratio"]) * n_train))
+        n_i = n_train - n_s - n_c
+        assert n_s > 0 and n_c > 0 and n_i > 0
+
+        pinned_pos = None
+        if pin_cfg:
+            pin_n = int(tl["pin_exact_count"])
+            if pin_n > n_c:
+                raise ValueError(f"pin_exact_count ({pin_n}) exceeds candidate_size ({n_c}).")
+            pinned_pos = np.asarray(subset["subset_pos"][:pin_n], dtype=np.int64)
+            pool_mask = np.ones(n_train, dtype=bool)
+            pool_mask[pinned_pos] = False
+            pool_pos = np.flatnonzero(pool_mask)
+            n_fill_c = n_c - int(pinned_pos.size)
+
+        partitions = []
+        for p in range(max_p):
+            g = torch.Generator().manual_seed(p_seed + p)
+            if pin_cfg and pinned_pos is not None:
+                perm_pool = pool_pos[torch.randperm(pool_pos.size, generator=g).numpy()]
+                sc_pos = np.sort(np.concatenate([pinned_pos, perm_pool[:n_fill_c]]))
+                si_pos = np.sort(perm_pool[n_fill_c : n_fill_c + n_i])
+                ss_pos = np.sort(perm_pool[n_fill_c + n_i :])
+            else:
+                perm = torch.randperm(n_train, generator=g).numpy()
+                ss_pos = np.sort(perm[:n_s])
+                sc_pos = np.sort(perm[n_s : n_s + n_c])
+                si_pos = np.sort(perm[n_s + n_c :])
+            partitions.append({"ss_pos": ss_pos, "sc_pos": sc_pos, "si_pos": si_pos})
+
+        part_data = {
+            "split_hash": split["split_hash"],
+            "partition_seed": p_seed,
+            "shared_ratio": float(tl["shared_ratio"]),
+            "candidate_ratio": float(tl["candidate_ratio"]),
+            "n_train": n_train,
+            "shared_size": n_s,
+            "candidate_size": n_c,
+            "independent_size": n_i,
+            "partitions": partitions,
+        }
+        if pin_cfg and pinned_pos is not None:
+            part_data["pin_exact_targets_in_sc"] = True
+            part_data["pin_exact_count"] = int(pinned_pos.size)
+            part_data["pinned_pos"] = pinned_pos
+        verify_partitions(part_data, split, cfg, exact_subset=subset if pin_cfg else None)
+        torch.save(part_data, part_path)
+        tag = f"targeted (pinned={pinned_pos.size})" if pin_cfg else "random"
+        print(f"[SAVED] {max_p} {tag} partitions (SS={n_s}, SC={n_c}, SI={n_i}): {part_path}")
+
+    if pin_cfg:
+        pinned_pos = np.asarray(part_data["pinned_pos"], dtype=np.int64)
+        non_pin = np.ones(n_train, dtype=bool)
+        non_pin[pinned_pos] = False
+        n_non_pin = int(non_pin.sum())
+        non_pin_prob = (part_data["candidate_size"] - pinned_pos.size) / n_non_pin if n_non_pin > 0 else 0.0
+        print(
+            f"  [TARGETED] {pinned_pos.size} pinned targets appear in SC on EVERY partition (100% coverage); "
+            f"non-pinned SC probability = {non_pin_prob:.4f}/partition."
+        )
+
+    for k in sorted({5, 10, 20, max_p}):
+        if k <= len(part_data["partitions"]):
+            sc_cov = np.zeros(n_train, dtype=np.int32)
+            sym_cov = np.zeros(n_train, dtype=np.int32)
+            for p in part_data["partitions"][:k]:
+                sc_cov[p["sc_pos"]] += 1
+                sym_cov[p["sc_pos"]] += 1
+                sym_cov[p["si_pos"]] += 1
+            print(
+                f"  Coverage @ K={k:2d} | SC-only: mean={sc_cov.mean():.2f}, zero={(sc_cov == 0).sum()} | "
+                f"Symmetric (SC+SI): mean={sym_cov.mean():.2f}, zero={(sym_cov == 0).sum()}"
+            )
 
 
 def train_fixed_epochs(
@@ -781,8 +872,14 @@ def cmd_partitioned(cfg: dict, args) -> None:
     data, num_classes = load_clean_dataset(cfg)
     split = torch.load(tl["split_path"], weights_only=False)
     verify_split(split, data, num_classes, cfg)
+
+    pin_cfg = bool(tl.get("pin_exact_targets_in_sc", False))
+    subset = None
+    if pin_cfg:
+        subset = torch.load(tl["exact_subset_path"], weights_only=False)
+        verify_exact_subset(subset, split, cfg)
     part_data = torch.load(tl["partitions_path"], weights_only=False)
-    verify_partitions(part_data, split, cfg)
+    verify_partitions(part_data, split, cfg, exact_subset=subset)
 
     epochs = int(args.epochs if args.epochs is not None else cfg["training"]["epochs"])
     seeds = [int(s) for s in (args.seeds if args.seeds is not None else tl["model_seeds"])]
@@ -824,6 +921,17 @@ def cmd_partitioned(cfg: dict, args) -> None:
             "candidate_size": int(part_data["candidate_size"]),
             "independent_size": int(part_data["independent_size"]),
             "partitions_path": str(tl["partitions_path"]),
+            "pin_exact_targets_in_sc": pin_cfg,
+            **(
+                {
+                    "pin_exact_count": int(tl["pin_exact_count"]),
+                    "exact_subset_seed": int(subset["exact_subset_seed"]),
+                    "exact_subset_size": int(subset["exact_subset_size"]),
+                    "exact_subset_path": str(tl["exact_subset_path"]),
+                }
+                if pin_cfg and subset is not None
+                else {}
+            ),
         },
     }
     invocation = {
@@ -918,10 +1026,11 @@ def cmd_partitioned(cfg: dict, args) -> None:
 
     if fit_times:
         mean_t = float(np.mean(fit_times))
+        max_p = len(part_data["partitions"])
         print(
             f"\nSaved under: {out_root}\n"
             f"Profile: mean {mean_t:.2f}s / model fit ({2 * mean_t:.2f}s / pair). "
-            f"Est. 40 partitions x {len(seeds)} seeds = {mean_t * 80 * len(seeds) / 60:.1f} min."
+            f"Est. {max_p} partitions x {len(seeds)} seeds = {mean_t * 2 * max_p * len(seeds) / 60:.1f} min."
         )
 
 

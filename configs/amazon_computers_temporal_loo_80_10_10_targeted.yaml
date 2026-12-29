@@ -1,0 +1,61 @@
+# Targeted 80/10/10 (NCMemo Appendix I.2 ratios) pinning the first
+# 100 exact-LOO targets in SC on every partition. Reuses Experiment A's split,
+# exact subset, and exact_ep300_* runs.
+device: cuda
+
+dataset:
+  name: amazon-computers
+  root: data
+  normalize: true
+
+noise:
+  type: clean
+  rate: 0.0
+  seed: 42
+
+model:
+  name: gcn
+  hidden_channels: 64
+  n_layers: 2
+  dropout: 0.5
+  self_loop: true
+  use_residual: false
+  jk: none
+  normalization: layer
+  heads: 8
+  mlp_layers: 1
+  train_eps: false
+  use_pe: false
+  pe_dim: 8
+  inner_gnn: gcn
+  pre_linear: false
+  lin_res: false
+  mod_norm: none
+  pre_ln: false
+
+training:
+  method: standard
+  lr: 0.01
+  weight_decay: 5.0e-4
+  epochs: 300
+  mode: transductive
+  early_stopping: false
+
+temporal_loo:
+  split_seed: 42
+  train_ratio: 0.8
+  val_ratio: 0.1
+  split_path: splits/amazon-computers_split.pt
+  partition_seed: 3000
+  shared_ratio: 0.80              # SS = 8,801
+  candidate_ratio: 0.10           # SC = 1,100 (100 pinned targets + 1,000 random fillers); SI = 1,100
+  max_partitions: 40              # Pre-generate 40; run K=10 or K=20 first, scale to 40 if helpful
+  pin_exact_targets_in_sc: true
+  pin_exact_count: 100
+  save_scope: eval                # eval keeps SC+SI (~5 MiB/pair at 10%/10%); sc halves it again
+  partitions_path: splits/amazon-computers_partitions_80_10_10_targeted100.pt
+  exact_subset_size: 200
+  exact_subset_seed: 2000
+  exact_subset_path: splits/amazon-computers_exact_subset.pt
+  model_seeds: [0, 1, 2]
+  output_dir: results/amazon-computers_temporal_loo_80_10_10_targeted
